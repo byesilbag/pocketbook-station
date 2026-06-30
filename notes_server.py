@@ -45,7 +45,11 @@ button {{ width: 100%; padding: 12px; font-size: 18px; background: #333; color: 
         notes = data.get('notes', [''])[0]
         with open(NOTES_FILE, 'w') as f:
             f.write(notes)
-        os.system('python3 /home/bilbo/projects/pocketbook-weather/weather_image.py && ssh -T -p 2222 -oHostKeyAlgorithms=+ssh-rsa -i /home/bilbo/.ssh/pb_key -oStrictHostKeyChecking=no sreader@192.168.68.112 "setsid /ebrmain/bin/browser.app http://192.168.68.113:8888/ > /tmp/browser.log 2>&1 &"')
+        # Regenerate the image AND the native .ibm the device pulls.
+        # (No SSH browser push anymore — the device pulls on its own schedule;
+        # the note appears on the next refresh / when the device next wakes.)
+        os.system('cd /home/bilbo/projects/pocketbook-weather && '
+                  'python3 weather_image.py && python3 make_ibm.py')
         self.send_response(303)
         self.send_header('Location', '/')
         self.end_headers()

@@ -1,20 +1,77 @@
 # PocketBook 614W — E-Ink Weather Display
 
-A weekend project that turns a PocketBook 614W e-reader into a always-on weather display, showing current conditions, a 3-day forecast, BBC Türkçe headlines, and personal notes — all rendered as a clean black-and-white image on e-ink.
+A weekend project that turns a PocketBook 614W e-reader into an always-on,
+battery-friendly weather display: current conditions, a 3-day forecast,
+BBC Türkçe headlines, and personal notes, rendered as a clean black-and-white
+image on e-ink.
 
-Inspired by [melihkarakelle/kindle4-weather-display](https://github.com/melihkarakelle/kindle4-weather-display), which does the same thing for a Kindle 4 NT. The weather image generation script is directly based on that project, adapted for Turkish locale and this setup.
+A Raspberry Pi generates the image; the e-reader runs a small native app that
+**wakes itself from deep sleep every few hours**, pulls the latest image over
+Wi-Fi, draws it, turns Wi-Fi back off, and goes back to sleep — all with no root
+on the device.
 
 ![screenshot](images/pocketbook.jpeg)
+
 ---
 
 ## How It Works
 
-A Raspberry Pi runs two services:
+```
+┌──────────────────────────┐                ┌────────────────────────────┐
+│      Raspberry Pi        │                │     PocketBook 614W        │
+│                          │                │                            │
+│  weather_image.py  ──▶ kindle_weather.png │  weather.app (native)      │
+│  make_ibm.py       ──▶ kindle_weather.ibm │   on a 6h SetHardTimer:    │
+│  server.py  (HTTP :8888) │◀──── HTTP ─────│   wake → NetConnect →      │
+│  notes_server.py (:8889) │   (pulls .ibm) │   download .ibm → draw →   │
+│                          │                │   NetDisconnect → sleep    │
+└──────────────────────────┘                └────────────────────────────┘
+         ▲
+         │ browser (add notes)
+┌──────────────────────────┐
+│   Phone / any device     │
+└──────────────────────────┘
+```
 
-- A **weather image generator** that fetches data from [wttr.in](https://wttr.in) and BBC Türkçe RSS, renders a 600×800 B&W PNG, and serves it over HTTP.
-- A **notes web server** that lets you add short personal notes (visible on the display) from any device on the local network.
+Every 30 minutes a cron job regenerates the image on the Pi. The PocketBook
+pulls it on **its own** schedule (default every 6 hours) using the firmware's
+`SetHardTimer`, which wakes the device from deep sleep. Between refreshes the
+device is suspended with Wi-Fi off, so a charge lasts a long time.
 
-Every 30 minutes, the Pi regenerates the image and triggers the PocketBook's built-in browser to reload the page. The e-reader stays on the local network and displays the latest image without any interaction needed.
+---
+
+## Why a native app (and not the browser)?
+
+The first version used the device's built-in browser, auto-refreshed by the Pi
+pushing an SSH command every 30 minutes. That kept the device awake and Wi-Fi
+permanently connected — which drained the small 1300 mAh battery in a day or two.
+
+To fix that, the device has to **sleep** between refreshes and **wake itself** on
+a timer. On this locked-down firmware (4.4) that is only possible from a compiled
+inkview app:
+
+- `sreader` is not root and **cannot** arm the RTC wake alarm
+  (`/sys/class/rtc/rtc0/wakealarm` is root-only; `/dev/rtc0` is writable but the
+  RTC isn't registered as a PM wakeup source).
+- A shell `sleep` loop doesn't work — userspace freezes in deep sleep, so the
+  timer never advances.
+- `ifconfig`/`wl`/`wpa_cli` all need root; the setuid `suspend` binary is broken
+  on this kernel (`/dev/apm_bios` is missing).
+
+The inkview **`SetHardTimer`** API hands the wake to the firmware's privileged
+process, so it works with no root. `NetConnect`/`NetDisconnect` likewise toggle
+Wi-Fi without root. That's why the solution is a small C app, `weather.c`.
+
+---
+
+## The image format gotcha
+
+The on-device JPEG/PNG decoders on this firmware are broken: `LoadJPEG` returns a
+valid-sized but **all-black** bitmap. So the Pi converts the PNG into a **raw
+inkview bitmap** (`make_ibm.py` → `kindle_weather.ibm`): an 8-byte header
+(`u16 width, height, depth, scanline`, little-endian) plus pixel data, at
+**depth 2** (4 gray levels, the depth `DrawBitmap` renders reliably here). The
+app downloads this and feeds it straight to `DrawBitmap` — no decoding on device.
 
 ---
 
@@ -23,197 +80,123 @@ Every 30 minutes, the Pi regenerates the image and triggers the PocketBook's bui
 - Current weather: temperature, feels like, humidity, wind, sunrise/sunset, pressure
 - 3-day forecast with weather icons
 - BBC Türkçe news headlines
-- Personal notes section (editable via web UI from phone or any browser)
-- Auto-refresh every 30 minutes
-- Power-off screen also shows the weather image (as a BMP logo)
-- SSH access to the device for remote management
+- Personal notes (editable from any browser on the LAN); saving a note
+  regenerates the image + `.ibm` immediately
+- Self-waking auto-refresh every 6 hours — fully hands-off
+- Wi-Fi off and CPU suspended between refreshes (battery-friendly)
+- SSH access to the device for installing/updating the app (no root needed)
 
 ---
 
 ## The Device
 
-**PocketBook 614W** — a budget 6" e-reader from around 2014, running firmware 4.4 on Linux. It has Wi-Fi, a 600×800 E-Ink Pearl display, 256MB RAM, and a 1GHz ARM CPU.
-
-There is no official way to get root or SSH on this device. The popular [pbjb](https://github.com/ezdiy/pbjb) jailbreak tool only supports firmware 5.x (PB62x/740 series), and the 614W is capped at firmware 4.4 — a completely different kernel and SDK. So the approach here is different.
-
----
-
-## How SSH Was Achieved (Without Root)
-
-Since pbjb doesn't support firmware 4.x, a different path was needed:
-
-1. PocketBook allows placing `.app` shell scripts in the `applications/` folder on internal storage — these appear in the app menu and run as the `sreader` user.
-2. The device ships with `dropbear` (SSH server) in `/sbin/`, but it won't start without a host key and has no writable home directory for `sreader` (`HOME=/`, read-only filesystem).
-3. By generating a host key on the host machine, encoding it as base64, and embedding it in a startup script, dropbear can be started with the key written to `/tmp/`.
-4. The `-G <ip>` flag on this old version of dropbear (2014.65) allows passwordless login from specific IP addresses, bypassing the need to write `authorized_keys` to a read-only path.
-5. SCP doesn't work (SFTP subsystem is permission-denied for `sreader`), so file transfers are done via `cat file | ssh ... 'cat > /path'`.
-6. PTY allocation fails (can't chown `/dev/pts`), so all SSH commands use `ssh -T`.
-
-The startup script lives in `applications/ssh-test.app` and must be run manually once after each reboot. Attempts to autostart it via `/mnt/secure/runonce/` (which works on firmware 5.x) did not work on 4.4.
+**PocketBook 614W** — a budget 6" e-reader from ~2014, firmware 4.4 on Linux.
+600×800 E-Ink (4-bit / 16-gray panel, `bpp=4`), Wi-Fi, ~256 MB RAM, 1 GHz ARM,
+1300 mAh battery. There is no official root/SSH; firmware is capped at 4.4 (the
+`pbjb` jailbreak only supports 5.x), so the approach below works without root.
 
 ---
 
-## Architecture
+## Repository layout
 
-```
-┌─────────────────────┐         ┌──────────────────────┐
-│   Raspberry Pi      │         │   PocketBook 614W    │
-│                     │         │                      │
-│  weather_image.py   │──HTTP──▶│  Built-in browser    │
-│  (port 8888)        │         │  (auto-refreshed)    │
-│                     │         │                      │
-│  notes_server.py    │──SSH───▶│  dropbear (port 2222)│
-│  (port 8889)        │         │                      │
-└─────────────────────┘         └──────────────────────┘
-         ▲
-         │ browser
-┌─────────────────────┐
-│  Phone / any device │
-│  (notes web UI)     │
-└─────────────────────┘
-```
+| File | Runs on | Purpose |
+|------|---------|---------|
+| `weather.c` | PocketBook | Native inkview app: self-wake, download `.ibm`, draw, Wi-Fi off |
+| `weather_image.py` | Pi | Fetch weather + news, render `kindle_weather.png` (+ `.jpg`) |
+| `make_ibm.py` | Pi | Convert the PNG → `kindle_weather.ibm` (raw 2-bit inkview bitmap) |
+| `server.py` | Pi | HTTP server (port 8888) serving the image folder |
+| `notes_server.py` | Pi | Notes web UI (port 8889); regenerates image + `.ibm` on save |
+| `ssh-test.app` | PocketBook | Starts dropbear (SSH) — run once after each boot |
+| `Dockerfile`, `build.sh` | Pi | Cross-compile `weather.c` → `weather.app` |
 
 ---
 
-## Requirements
+## SSH without root
 
-### Raspberry Pi (or any always-on Linux machine)
+Used here only to **install/update** `weather.app` (the display itself needs no
+SSH). PocketBook runs `.app` shell scripts from `applications/` as `sreader`, and
+ships `dropbear` in `/sbin/`. `ssh-test.app` generates a host key in `/tmp` and
+starts dropbear with `-G <ip>` (passwordless login from a specific IP). Caveats:
 
-- Python 3
-- `Pillow` — image generation
-- `requests` — HTTP calls
-- `DejaVu Sans` fonts — Turkish character support (`fonts-dejavu` package)
-- `dropbear` — only needed on the host if you want to generate a host key locally (`brew install dropbear` on Mac, `apt install dropbear` on Linux)
+- Run `ssh-test.app` once from the app menu after each reboot.
+- No PTY (`ssh -T` only); SCP doesn't work — transfer files with
+  `cat file | ssh ... 'cat > /path'`.
+- Autostart via `/mnt/secure/runonce/` is firmware-5.x only, so the one tap after
+  reboot is unavoidable.
+
+See `ssh-test.app` for the host-key / `-G` setup.
+
+---
+
+## Setup
+
+### 1. Raspberry Pi (image server)
 
 ```bash
 sudo apt install fonts-dejavu
 pip3 install requests Pillow --break-system-packages
 ```
 
-### PocketBook 614W
+Edit `weather_image.py` for your location/feeds (`LOCATION_QUERY`, `BBC_RSS`,
+paths). Run the services (install as systemd units for production):
 
-- Firmware 4.4.x
-- Wi-Fi connection
-- No additional software needed — uses built-in dropbear and browser
+```bash
+python3 server.py        # serves the folder on :8888
+python3 notes_server.py  # notes UI on :8889
+```
+
+Cron to refresh the image + `.ibm` every 30 minutes:
+
+```
+*/30 * * * * cd ~/projects/pocketbook-weather && python3 weather_image.py && python3 make_ibm.py >> /tmp/weather_cron.log 2>&1
+```
+
+### 2. Build `weather.app` (on the Pi)
+
+The 614W needs the 2014 `arm-obreey-linux-gnueabi` toolchain (32-bit x86),
+wrapped in Docker so it runs under qemu emulation on the Pi. Set `IMG_URL` in
+`weather.c` to your Pi's `http://<ip>:8888/kindle_weather.ibm`, then:
+
+```bash
+./build.sh    # registers qemu, clones the SDK, cross-compiles -> ./weather.app
+```
+
+See `BUILD.md` for details.
+
+### 3. Install on the device
+
+```bash
+# start dropbear first: tap ssh-test.app on the device once
+cat weather.app | ssh -T -p 2222 -oHostKeyAlgorithms=+ssh-rsa \
+    sreader@<device-ip> 'cat > /mnt/ext1/applications/weather.app'
+```
+
+Then open **weather** from the app menu once. From then on the device refreshes
+itself every 6 hours with no interaction (only a full reboot needs one tap).
 
 ---
 
-## Setup
+## Configuration (`weather.c`)
 
-### 1. Clone and configure
+| Macro | Meaning |
+|-------|---------|
+| `IMG_URL` | URL of `kindle_weather.ibm` on the Pi |
+| `REFRESH_MS` | Refresh interval (default `6 * 3600 * 1000` = 6 h) |
+| `DO_NETDISCONNECT` | `1` = drop Wi-Fi after each refresh (battery) |
 
-```bash
-git clone https://github.com/yourusername/pocketbook-weather
-cd pocketbook-weather
-```
-
-Edit `weather_image.py`:
-```python
-LOCATION_QUERY = "YourCity,Country"
-LOCATION_LABEL = "Your City"
-TIDE_RSS = ""   # leave empty unless you want tide times
-BBC_RSS = "https://www.bbc.co.uk/turkce/index.xml"  # or any RSS feed
-OUTPUT_PATH = "/path/to/pocketbook-weather/kindle_weather.png"
-```
-
-### 2. Generate a host key for dropbear
-
-```bash
-dropbearkey -t rsa -f /tmp/pb_host_key
-base64 -i /tmp/pb_host_key | tr -d '\n'
-```
-
-Embed the base64 output into `ssh-test.app`.
-
-### 3. Set up the PocketBook
-
-- Copy `ssh-test.app` to the `applications/` folder on the device (create it if it doesn't exist)
-- Connect to Wi-Fi on the device
-- Run `ssh-test.app` from the app menu
-- Open the browser and navigate to `http://<pi-ip>:8888/`
-
-### 4. Start services on Pi
-
-Test manually first:
-
-```bash
-python3 weather_image.py
-python3 server.py        # weather image HTTP server on port 8888
-python3 notes_server.py  # notes web UI on port 8889
-```
-
-For production, install as systemd services so they start automatically on boot:
-
-**`/etc/systemd/system/pb-weather.service`**
-```ini
-[Unit]
-Description=PocketBook Weather Server
-After=network.target
-
-[Service]
-User=<your-user>
-ExecStart=/usr/bin/python3 /path/to/pocketbook-weather/server.py
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
-```
-
-**`/etc/systemd/system/pb-notes.service`**
-```ini
-[Unit]
-Description=PocketBook Notes Server
-After=network.target
-
-[Service]
-User=<your-user>
-ExecStart=/usr/bin/python3 /path/to/pocketbook-weather/notes_server.py
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Enable and start both:
-
-```bash
-sudo systemctl enable pb-weather pb-notes
-sudo systemctl start pb-weather pb-notes
-```
-
-### 5. Set up cron jobs on Pi
-
-```bash
-crontab -e
-```
-
-```
-*/30 * * * * python3 /path/to/weather_image.py >> /tmp/weather_cron.log 2>&1
-*/30 * * * * ssh -T -p 2222 -oHostKeyAlgorithms=+ssh-rsa -i /home/user/.ssh/pb_key -oStrictHostKeyChecking=no sreader@<pocketbook-ip> 'setsid /ebrmain/bin/browser.app "http://<pi-ip>:8888/" > /tmp/browser.log 2>&1 &'
-```
+A debug log is written on the device to `/mnt/ext1/weather.log`.
 
 ---
 
-## Notes Web UI
+## Known limitations
 
-Access `http://<pi-ip>:8889` from any device on the local network. Each line becomes a separate note on the display (max 3 lines). Saving a note immediately regenerates the weather image and refreshes the PocketBook.
-
----
-
-## Power-Off Screen
-
-The weather image is also written as a BMP logo to the device, so it appears when the device is fully powered off. The PocketBook 614W uses a 4-bit palette BMP at 600×800. See the BMP conversion notes in the setup section for how to convert and transfer the image manually.
-
----
-
-## Known Limitations
-
-- SSH must be started manually after each reboot (tap `ssh-test.app` once)
-- No interactive SSH shell (PTY allocation fails for non-root user)
-- File transfer via SCP doesn't work; pipe-based transfer is used instead
-- `meta refresh` in HTML is not supported by the PocketBook browser; the Pi triggers a refresh via SSH instead
-- Weather icons require `weathericons.ttf` (not included); falls back to simple circles
-- The device's sleep screen (the animated "zzz" bubble) cannot be changed without root
+- After a full reboot you must tap `ssh-test.app` (for SSH) and `weather.app`
+  (to restart the display loop) once — no root-free autostart on firmware 4.4.
+- The on-device JPEG/PNG decoders don't work; the raw `.ibm` path is required.
+- A new note appears on the device only at the next refresh (or when you wake the
+  device) — a sleeping device can't be pushed to.
+- While the device sleeps it's unreachable over SSH (Wi-Fi off); wake it to update
+  the app.
 
 ---
 
@@ -221,4 +204,4 @@ The weather image is also written as a BMP logo to the device, so it appears whe
 
 - Weather image generation based on [melihkarakelle/kindle4-weather-display](https://github.com/melihkarakelle/kindle4-weather-display)
 - Weather data from [wttr.in](https://wttr.in)
-- SSH/root approach inspired by [ezdiy/pbjb](https://github.com/ezdiy/pbjb) (though pbjb itself does not support this device)
+- inkview API reference: [dennwc/inkview](https://github.com/dennwc/inkview); SDK: [blchinezu/pocketbook-sdk](https://github.com/blchinezu/pocketbook-sdk)

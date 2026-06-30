@@ -30,6 +30,8 @@ BBC_RSS = "https://www.bbc.co.uk/turkce/index.xml"
 
 KINDLE_W, KINDLE_H = 600, 800
 OUTPUT_PATH = "/home/bilbo/projects/pocketbook-weather/kindle_weather.png"
+# JPEG copy for the native inkview app (LoadJPEG). Served by server.py over HTTP.
+OUTPUT_JPG = OUTPUT_PATH.rsplit(".", 1)[0] + ".jpg"
 
 _FONT_BOLD_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf","/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -411,6 +413,14 @@ def generate_image(data, tides=None, news=None):
     img_bw = img.convert("1", dither=Image.Dither.FLOYDSTEINBERG).convert("L")
     img_bw.save(OUTPUT_PATH)
     print(f"Saved: {OUTPUT_PATH}")
+    # JPEG copy for the native inkview app (weather.app / LoadJPEG).
+    # Must be RGB (3-channel): inkview's LoadJPEG mis-decodes grayscale JPEGs
+    # and renders them black on the device.
+    try:
+        img_bw.convert("RGB").save(OUTPUT_JPG, "JPEG", quality=85)
+        print(f"Saved: {OUTPUT_JPG}")
+    except Exception as e:
+        print(f"JPEG save failed (non-fatal): {e}", file=sys.stderr)
     return OUTPUT_PATH
 
 
